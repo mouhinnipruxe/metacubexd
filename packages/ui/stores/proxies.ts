@@ -281,13 +281,31 @@ export const useProxiesStore = defineStore('proxies', () => {
     replaceNodeLatency(resolvedNodeName, finalTestUrl, resultDelay)
   }
 
-  const recordLatencyTestResults = (
-    results: Record<string, number>,
+  const createLatencyTestRecorder = (
+    nodeNames: string[],
     testUrl: string | null,
   ) => {
-    Object.entries(results).forEach(([nodeName, delay]) => {
-      recordLatencyTestResult(nodeName, testUrl, delay)
-    })
+    const finalTestUrl = normalizeLatencyTestUrl(testUrl)
+    const groupRecorders = new Map(
+      nodeNames
+        .filter(isGroupProbeTarget)
+        .map((name) => [name, createGroupProbeRecorder(name, finalTestUrl)]),
+    )
+    return (results: Record<string, number>) => {
+      Object.entries(results).forEach(([nodeName, delay]) => {
+        const recordGroup = groupRecorders.get(nodeName)
+        if (recordGroup) recordGroup(delay)
+        else if (!isGroupProbeTarget(nodeName))
+          recordLatencyTestResult(nodeName, finalTestUrl, delay)
+      })
+      // Successful batch responses contain only members that passed the probe.
+      if (Object.keys(results).length) {
+        for (const [name, recordGroup] of groupRecorders) {
+          if (!(name in results))
+            recordGroup(configStore.latencyQualityMap.NOT_CONNECTED)
+        }
+      }
+    }
   }
 
   // Set proxies info
@@ -470,6 +488,27 @@ export const useProxiesStore = defineStore('proxies', () => {
       : []
   }
 
+  const createGroupProbeRecorder = (name: string, testUrl: string) => {
+    const selection = groupSelection(name)
+    let probe = groupProbes[name]
+    if (probe?.selection !== selection) {
+      probe = { selection, history: {} }
+      groupProbes[name] = probe
+    }
+    return (delay: number) => {
+      if (groupProbes[name] !== probe || selection !== groupSelection(name))
+        return
+      const history = [
+        ...(probe.history[testUrl] ?? []),
+        { time: new Date().toISOString(), delay },
+      ].slice(-LATENCY_HISTORY_MAX)
+      groupProbes[name] = {
+        ...probe,
+        history: { ...probe.history, [testUrl]: history },
+      }
+    }
+  }
+
   // Get now proxy node name (recursive)
   const getNowProxyNodeName = (name: string): string => {
     let node: ProxyInfo | undefined = proxyNodeMap.value[name]
@@ -636,31 +675,9 @@ export const useProxiesStore = defineStore('proxies', () => {
     const finalTestUrl = normalizeLatencyTestUrl(testUrl)
     const group = isGroupProbeTarget(nodeName)
     if (group && proxyLatencyTestingMap.value[nodeName]) return
-    const selection = group ? groupSelection(nodeName) : undefined
-    let probe = groupProbes[nodeName]
-    if (selection !== undefined && probe?.selection !== selection) {
-      probe = { selection, history: {} }
-      groupProbes[nodeName] = probe
-    }
-    const recordGroupProbe = (delay: number) => {
-      if (
-        !probe ||
-        groupProbes[nodeName] !== probe ||
-        selection !== groupSelection(nodeName)
-      )
-        return
-      const history = [
-        ...(probe.history[finalTestUrl] ?? []),
-        {
-          time: new Date().toISOString(),
-          delay,
-        },
-      ].slice(-LATENCY_HISTORY_MAX)
-      groupProbes[nodeName] = {
-        ...probe,
-        history: { ...probe.history, [finalTestUrl]: history },
-      }
-    }
+    const recordGroupProbe = group
+      ? createGroupProbeRecorder(nodeName, finalTestUrl)
+      : undefined
     const nodeRecommendationStore = useNodeRecommendationStore()
     // The Latency pill renders a spinner while this flag is set, hiding the
     // underlying value entirely, so there's no reason to clear it pre-flight
@@ -676,7 +693,7 @@ export const useProxiesStore = defineStore('proxies', () => {
       )
 
       if (group) {
-        recordGroupProbe(delay)
+        recordGroupProbe?.(delay)
         return
       }
       recordLatencyTestResult(nodeName, finalTestUrl, delay)
@@ -688,7 +705,7 @@ export const useProxiesStore = defineStore('proxies', () => {
       )
     } catch {
       if (group) {
-        recordGroupProbe(configStore.latencyQualityMap.NOT_CONNECTED)
+        recordGroupProbe?.(configStore.latencyQualityMap.NOT_CONNECTED)
         return
       }
       // Transport failure (timeout/network): leave latencyMap untouched so the
@@ -718,6 +735,7 @@ export const useProxiesStore = defineStore('proxies', () => {
       currentProxyGroup?.testType,
     )
     const memberNames = currentProxyGroup?.all ?? [proxyGroupName]
+    const recordResults = createLatencyTestRecorder(memberNames, finalTestUrl)
 
     try {
       let results: Record<string, number>
@@ -747,7 +765,13 @@ export const useProxiesStore = defineStore('proxies', () => {
         // keep the last known values and only append failure datapoints.
         const failedDelay = configStore.latencyQualityMap.NOT_CONNECTED
         const failedResults: Record<string, number> = {}
+        const failedGroups: Record<string, number> = {}
         for (const memberName of memberNames) {
+          if (isGroupProbeTarget(memberName)) {
+            failedResults[memberName] = failedDelay
+            failedGroups[memberName] = failedDelay
+            continue
+          }
           const resolved = getNowProxyNodeName(memberName)
           if (!resolved) continue
           failedResults[resolved] = failedDelay
@@ -755,6 +779,7 @@ export const useProxiesStore = defineStore('proxies', () => {
             appendLatencyHistoryEntry(resolved, finalTestUrl, failedDelay)
           }
         }
+        if (responseStatus === 504) recordResults(failedGroups)
         nodeRecommendationStore.recordBatchResults(failedResults)
         return
       }
@@ -764,7 +789,7 @@ export const useProxiesStore = defineStore('proxies', () => {
       } catch {
         /* empty */
       }
-      recordLatencyTestResults(results, finalTestUrl)
+      recordResults(results)
       nodeRecommendationStore.recordBatchResults(results)
     } finally {
       proxyGroupLatencyTestingMap.value[proxyGroupName] = false
@@ -890,7 +915,7 @@ export const useProxiesStore = defineStore('proxies', () => {
     clearLatencyTestStateForNodes,
     clearLatencyTestStateForGroup,
     recordLatencyTestResult,
-    recordLatencyTestResults,
+    createLatencyTestRecorder,
     isProxyGroup,
     proxyLatencyTest,
     proxyGroupLatencyTest,

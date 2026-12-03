@@ -49,7 +49,8 @@ const mockProxiesStore: {
   clearLatencyTestStateForNodes: ReturnType<typeof vi.fn>
   fetchProxies: ReturnType<typeof vi.fn>
   recordLatencyTestResult: ReturnType<typeof vi.fn>
-  recordLatencyTestResults: ReturnType<typeof vi.fn>
+  recordResults: ReturnType<typeof vi.fn>
+  createLatencyTestRecorder: ReturnType<typeof vi.fn>
   proxyProviderLatencyTest: ReturnType<typeof vi.fn>
   proxies: {
     name: string
@@ -63,7 +64,8 @@ const mockProxiesStore: {
   clearLatencyTestStateForNodes: vi.fn(),
   fetchProxies: vi.fn(),
   recordLatencyTestResult: vi.fn(),
-  recordLatencyTestResults: vi.fn(),
+  recordResults: vi.fn(),
+  createLatencyTestRecorder: vi.fn(() => mockProxiesStore.recordResults),
   proxyProviderLatencyTest: vi.fn(),
   proxies: [],
   proxyProviders: [],
@@ -363,6 +365,7 @@ describe('composables/useBatchLatencyTest', () => {
     it('records batch results in store', async () => {
       const groupResults = { node1: 100, node2: 200 }
       mockJson.mockResolvedValue(groupResults)
+      mockProxiesStore.proxies = [{ name: 'group1', all: ['node1', 'node2'] }]
 
       const { testGroupNodes } = useBatchLatencyTest()
 
@@ -371,10 +374,11 @@ describe('composables/useBatchLatencyTest', () => {
       expect(
         mockNodeRecommendationStore.recordBatchResults,
       ).toHaveBeenCalledWith(groupResults)
-      expect(mockProxiesStore.recordLatencyTestResults).toHaveBeenCalledWith(
-        groupResults,
+      expect(mockProxiesStore.createLatencyTestRecorder).toHaveBeenCalledWith(
+        ['node1', 'node2'],
         mockConfigStore.urlForLatencyTest,
       )
+      expect(mockProxiesStore.recordResults).toHaveBeenCalledWith(groupResults)
     })
 
     it('does not clear the existing latency state before group testing starts', async () => {
@@ -401,17 +405,14 @@ describe('composables/useBatchLatencyTest', () => {
 
       // testProxyGroup swallows the error into {} — testGroupNodes shouldn't
       // synthesize failures into latencyMap (would leave pills stuck at "---");
-      // recordLatencyTestResults still runs with the empty map so callers can
+      // recordResults still runs with the empty map so callers can
       // observe "no fresh data" without us clobbering existing values.
       await expect(testGroupNodes('group1')).resolves.toEqual({})
       expect(isRunning.value).toBe(false)
       expect(
         mockNodeRecommendationStore.recordBatchResults,
       ).toHaveBeenCalledWith({})
-      expect(mockProxiesStore.recordLatencyTestResults).toHaveBeenCalledWith(
-        {},
-        mockConfigStore.urlForLatencyTest,
-      )
+      expect(mockProxiesStore.recordResults).toHaveBeenCalledWith({})
       expect(
         mockProxiesStore.clearLatencyTestStateForGroup,
       ).not.toHaveBeenCalled()
@@ -430,10 +431,9 @@ describe('composables/useBatchLatencyTest', () => {
         'node-a': 80,
       })
       expect(isRunning.value).toBe(false)
-      expect(mockProxiesStore.recordLatencyTestResults).toHaveBeenCalledWith(
-        { 'node-a': 80 },
-        mockConfigStore.urlForLatencyTest,
-      )
+      expect(mockProxiesStore.recordResults).toHaveBeenCalledWith({
+        'node-a': 80,
+      })
     })
   })
 

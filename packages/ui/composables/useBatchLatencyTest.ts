@@ -93,7 +93,17 @@ export function useBatchLatencyTest() {
         })
         .json<Record<string, number>>()
       return result
-    } catch {
+    } catch (error) {
+      const status =
+        typeof error === 'object' && error !== null && 'response' in error
+          ? (error as { response?: { status?: number } }).response?.status
+          : undefined
+      if (status === 504) {
+        // The backend returns 504 only when every group member failed.
+        const members =
+          proxiesStore.proxies.find((g) => g.name === groupName)?.all ?? []
+        return Object.fromEntries(members.map((name) => [name, 0]))
+      }
       return {}
     }
   }
@@ -203,6 +213,10 @@ export function useBatchLatencyTest() {
       options?.url ??
       configStore.resolveLatencyTestUrl(group?.testUrl, group?.testType)
     const timeout = options?.timeout ?? configStore.latencyTestTimeoutDuration
+    const recordResults = proxiesStore.createLatencyTestRecorder(
+      group?.all ?? [groupName],
+      url,
+    )
 
     // Don't pre-clear latencyMap — testProxyGroup swallows transport errors
     // into `{}`, and any node not present in the response would otherwise be
@@ -221,7 +235,7 @@ export function useBatchLatencyTest() {
     try {
       const results = await testProxyGroup(groupName, url, timeout)
 
-      // Record whatever we got. recordBatchResults / recordLatencyTestResults
+      // Record whatever we got. recordBatchResults / recordResults
       // are no-ops on empty input, so an empty `{}` cleanly means "preserve
       // existing state".
       nodeRecommendationStore.recordBatchResults(results)
@@ -234,7 +248,7 @@ export function useBatchLatencyTest() {
       } catch {
         /* best-effort refresh */
       }
-      proxiesStore.recordLatencyTestResults?.(results, url)
+      recordResults(results)
 
       return results
     } finally {
